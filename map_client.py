@@ -187,12 +187,12 @@ def create_pickup_report(
     return result
 
 
-def get_trip_removal_counterparties() -> list[dict]:
+def get_trip_removal_counterparties(operation_type_filter: str = "trip_removal") -> list[dict]:
     """Контрагенты из справочника карты с operation_type=trip_removal."""
     result = []
     for item in get_counterparties():
         operation_type = str(item.get("operation_type") or "").strip().lower()
-        if operation_type != "trip_removal":
+        if operation_type != operation_type_filter:
             continue
         result.append(
             {

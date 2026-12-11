@@ -25,7 +25,7 @@ from telegram.ext import (
 from map_client import get_trip_removal_counterparties
 from pickup_submission import send_submission
 from map_client import PickupReportRejected
-from trip_pickup import confirmation_payload, trip_sites, manual_site, add_trip_photos, trip_summary, prepare_trip_submission, _build_trip_row, _parse_volume, _is_private_contractor
+from trip_pickup import confirmation_payload, trip_sites, manual_site, add_trip_photos, trip_summary, prepare_trip_submission, parse_work_hours, _build_trip_row, _parse_volume, _is_private_contractor
 
 STATE_HODKA_SELECT = 0
 STATE_HODKA_COUNT = 1
@@ -207,9 +207,9 @@ def _hodka_action_keyboard(action: str, label: str) -> InlineKeyboardMarkup:
 async def _ask_hodka_photos(update: Update, context: ContextTypes.DEFAULT_TYPE, *, waybill_token=None) -> int:
     if not context.user_data.get('hodka_site') or not context.user_data.get('hodka_counterparty_id'):
         _clear_hodka_data(context)
-        await _send_hodka_text(update, 'Диалог был начат до обновления. Запустите /h заново и выберите площадку.')
+        await _send_hodka_text(update, 'Диалог был начат до обновления. Запустите /h или /w заново и выберите площадку.')
         return ConversationHandler.END
-    await _send_hodka_text(update, "Прикрепите до 10 фото кузова до/после вывоза одним или несколькими сообщениями. Разделять фото по типам не нужно.")
+    await _send_hodka_text(update, "Прикрепите до 10 фото работы или кузова до/после вывоза одним или несколькими сообщениями. Разделять фото по типам не нужно.")
     message = update.callback_query.message if update.callback_query else update.message
     await message.reply_text("Затем нажмите «Готово / Без фото».", reply_markup=_hodka_action_keyboard("hphotos_done", "Готово / Без фото"))
     return STATE_HODKA_PHOTOS
@@ -264,7 +264,7 @@ async def hodka_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         await asyncio.to_thread(send_submission, submission)
     except PickupReportRejected:
         logger.exception("API отклонило отчёт по ходкам")
-        await query.edit_message_text("Отчёт не принят. Проверьте данные у диспетчера. Нажмите /cancel, затем запустите /h заново.")
+        await query.edit_message_text("Отчёт не принят. Проверьте данные у диспетчера. Нажмите /cancel, затем запустите /h или /w заново.")
         return STATE_HODKA_CONFIRM
     except ValueError as e:
         await query.edit_message_text(str(e))
@@ -290,10 +290,10 @@ async def hodka_select_site(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     try:
         site = context.user_data['hodka_sites'][int(query.data.split(':')[1])]
     except (KeyError, ValueError, IndexError):
-        await query.edit_message_text("Список устарел. Запустите /h заново.")
+        await query.edit_message_text("Список устарел. Запустите /h или /w заново.")
         return ConversationHandler.END
     context.user_data['hodka_site'] = site
-    await query.edit_message_text("Введите количество ходок (целое число):")
+    await query.edit_message_text("Введите количество часов, например: 2,5" if context.user_data.get("hodka_hourly") else "Введите количество ходок (целое число):")
     return STATE_HODKA_COUNT
 
 
@@ -303,7 +303,7 @@ async def hodka_manual_site(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     except ValueError as e:
         await update.message.reply_text(str(e))
         return STATE_HODKA_SITE
-    await update.message.reply_text("Введите количество ходок (целое число):")
+    await update.message.reply_text("Введите количество часов, например: 2,5" if context.user_data.get("hodka_hourly") else "Введите количество ходок (целое число):")
     return STATE_HODKA_COUNT
 
 
@@ -312,19 +312,21 @@ async def hodka_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
     if not update.message:
         return ConversationHandler.END
 
-    counterparties = get_trip_removal_counterparties()
+    hourly = (update.message.text or "").split()[0].split("@")[0] == "/w"
+    counterparties = get_trip_removal_counterparties("hourly_work" if hourly else "trip_removal")
     counterparties = [c for c in counterparties if _counterparty_title(c)]
     if not counterparties:
         await update.message.reply_text(
-            "Не найдено контрагентов с operation_type=trip_removal."
+            "Не найдено контрагентов для этого типа работ."
         )
         return ConversationHandler.END
 
     _clear_hodka_data(context)
+    context.user_data["hodka_hourly"] = hourly
     context.user_data["hodka_counterparties"] = counterparties
 
     await update.message.reply_text(
-        "Команда /h (ходка/рейс).\nВыберите контрагента, для которого были сделаны ходки:",
+        "Выберите контрагента для почасовой работы:" if hourly else "Команда /h (ходка/рейс).\nВыберите контрагента, для которого были сделаны ходки:",
         reply_markup=_build_hodka_keyboard(counterparties),
     )
     return STATE_HODKA_SELECT
@@ -357,7 +359,7 @@ async def hodka_select_counterparty(
     counterparties = context.user_data.get("hodka_counterparties", [])
     if not isinstance(counterparties, list) or not (0 <= idx < len(counterparties)):
         _clear_hodka_data(context)
-        await query.edit_message_text("Список устарел. Запустите /h заново.")
+        await query.edit_message_text("Список устарел. Запустите /h или /w заново.")
         return ConversationHandler.END
 
     title = _counterparty_title(counterparties[idx])
@@ -381,6 +383,14 @@ async def hodka_save_count(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not update.message:
         return STATE_HODKA_COUNT
 
+    if context.user_data.get('hodka_hourly'):
+        try:
+            context.user_data['hodka_hours'] = str(parse_work_hours(update.message.text or ''))
+        except ValueError as exc:
+            await update.message.reply_text(str(exc))
+            return STATE_HODKA_COUNT
+        context.user_data['hodka_date_str'] = datetime.now().strftime('%d.%m.%Y')
+        return await _ask_waybill(update, context)
     trips_count = _parse_trips_count((update.message.text or "").strip())
     if not trips_count:
         await update.message.reply_text(
@@ -391,7 +401,7 @@ async def hodka_save_count(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     contractor = (context.user_data.get("hodka_selected_contractor") or "").strip()
     if not contractor:
         _clear_hodka_data(context)
-        await update.message.reply_text("Контрагент не выбран. Запустите /h заново.")
+        await update.message.reply_text("Контрагент не выбран. Запустите /h или /w заново.")
         return ConversationHandler.END
 
     date_str = datetime.now().strftime("%d.%m.%Y")
@@ -448,7 +458,7 @@ async def hodka_volume_callback(update: Update, context: ContextTypes.DEFAULT_TY
     trips_count = context.user_data.get("hodka_trips_count")
     if not trips_count:
         _clear_hodka_data(context)
-        await query.edit_message_text("Данные отчёта устарели. Запустите /h заново.")
+        await query.edit_message_text("Данные отчёта устарели. Запустите /h или /w заново.")
         return ConversationHandler.END
 
     body_volume = _parse_volume(data.replace("hvol:", "", 1))
@@ -575,7 +585,7 @@ async def hodka_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
 
 def get_hodka_conversation_handler() -> ConversationHandler:
     return ConversationHandler(
-        entry_points=[CommandHandler("h", hodka_start)],
+        entry_points=[CommandHandler(["h", "w"], hodka_start)],
         states={
             STATE_HODKA_SITE: [
                 CallbackQueryHandler(hodka_select_site, pattern=r"^(hsite:(\d+|manual)|hcancel)$"),

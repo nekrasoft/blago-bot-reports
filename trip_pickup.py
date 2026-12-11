@@ -4,7 +4,7 @@ import re
 from datetime import datetime
 from uuid import uuid4
 from pathlib import Path
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from hashlib import sha256
 
 from bunker_pickup import MAX_SITE_PHOTOS
@@ -127,8 +127,22 @@ def confirmation_payload(data: dict) -> str:
     return f'hconfirm:{key}'
 
 
+def parse_work_hours(text: str) -> Decimal:
+    if not re.fullmatch(r"\d+(?:[,.]\d{1,2})?", text.strip()):
+        raise ValueError('Введите количество часов от 0,01 до 1000, например: 2,5.')
+    value = Decimal(text.strip().replace(',', '.'))
+    if not Decimal('0.01') <= value <= 1000:
+        raise ValueError('Количество часов должно быть от 0,01 до 1000.')
+    return value.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+
+
 def trip_summary(data: dict) -> str:
     site = data['hodka_site']
+    if data.get('hodka_hourly'):
+        return (f"Почасовая работа: {data['hodka_selected_contractor']}\n"
+                f"Площадка: {', '.join(filter(None, (site['district'], site['address'])))}\n"
+                f"Часы: {data['hodka_hours']}\nФото: {len(data.get('hodka_photos') or [])}\n"
+                f"Путевой лист: {'приложен' if data.get('hodka_waybill') else 'не приложен'}")
     text = (f"Ходки: {data['hodka_selected_contractor']}\n"
             f"Площадка: {', '.join(filter(None, (site['district'], site['address'])))}\n"
             f"Количество ходок: {data['hodka_trips_count']}\n{data['hodka_volume_note']}\n"
@@ -142,6 +156,8 @@ def trip_summary(data: dict) -> str:
 def prepare_trip_submission(data: dict, *, source, user_id, name, chat_id, message_id=None):
     if data.get('hodka_submission'):
         return data['hodka_submission']
+    if data.get('hodka_hourly'):
+        return prepare_hourly_submission(data, source=source, user_id=user_id, name=name, chat_id=chat_id, message_id=message_id)
     volume = _parse_volume(data['hodka_volume_note'])
     if volume is not None:
         volume = volume.quantize(Decimal('0.01'))
@@ -165,6 +181,27 @@ def prepare_trip_submission(data: dict, *, source, user_id, name, chat_id, messa
     for token in submission['request']['waybill_tokens'] + submission['photo_tokens']:
         row['Примечание'] = format_note_with_waybill_token(row['Примечание'], token)
     # Freeze the exact same row and tokens for retries, including an ambiguous API response.
+    submission['row'] = row
+    data['hodka_submission'] = submission
+    return submission
+
+
+def prepare_hourly_submission(data: dict, *, source, user_id, name, chat_id, message_id=None):
+    hours = parse_work_hours(str(data['hodka_hours']))
+    if not data.get('hodka_counterparty_id'):
+        raise ValueError('Не выбран контрагент. Запустите /w заново.')
+    site = data['hodka_site']
+    note = ', '.join(filter(None, (site['district'], site['address'])))
+    row = _build_trip_row(data['hodka_selected_contractor'], str(hours), data['hodka_date_str'], note)
+    row.update({'Структура': 'ЮЛ - Почасовая работа', 'Единица тарифа': 'ч'})
+    draft = {'site_photos': data.get('hodka_photos') or [],
+             'waybills': [data['hodka_waybill']] if data.get('hodka_waybill') else []}
+    submission = prepare_submission(draft, source=source, user_id=user_id, name=name, chat_id=chat_id,
+        message_id=message_id, trip_details={'counterpartyId': data['hodka_counterparty_id'],
+        'workHours': str(hours), 'district': site['district'], 'address': site['address']}, sheet_row=row)
+    submission['request']['report_type'] = 'hourly'
+    for token in submission['request']['waybill_tokens'] + submission['photo_tokens']:
+        row['Примечание'] = format_note_with_waybill_token(row['Примечание'], token)
     submission['row'] = row
     data['hodka_submission'] = submission
     return submission

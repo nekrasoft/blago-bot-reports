@@ -66,7 +66,7 @@ from map_client import (
 )
 from persistent_context import PersistentMaxContext
 from pickup_submission import prepare_submission, send_submission, submission_identity
-from trip_pickup import confirmation_payload, trip_sites, manual_site, add_trip_photos, trip_summary, prepare_trip_submission
+from trip_pickup import confirmation_payload, trip_sites, manual_site, add_trip_photos, trip_summary, prepare_trip_submission, parse_work_hours
 
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
@@ -725,10 +725,10 @@ async def _ask_hodka_photos_max(event, context, *, waybill_token=None):
     data = await context.get_data()
     if not data.get('hodka_site') or not data.get('hodka_counterparty_id'):
         await context.clear()
-        await event.message.answer('Диалог был начат до обновления. Запустите /h заново и выберите площадку.')
+        await event.message.answer('Диалог был начат до обновления. Запустите /h или /w заново и выберите площадку.')
         return
     await context.set_state(HodkaDialog.waiting_photos)
-    await event.message.answer("Прикрепите до 10 фото кузова до/после вывоза. Можно загрузить несколько фото одним сообщением; разделять их по типам не нужно.",
+    await event.message.answer("Прикрепите до 10 фото работы или кузова до/после вывоза. Можно загрузить несколько фото одним сообщением; разделять их по типам не нужно.",
         attachments=[_hodka_keyboard_max("hphotos_done", "Готово / Без фото")])
 
 
@@ -754,11 +754,12 @@ async def handle_hodka_site_callback(event, context):
     try:
         site = data['hodka_sites'][int(payload.split(':')[1])]
     except (KeyError, IndexError, ValueError):
-        await event.message.answer("Список устарел. Запустите /h заново.")
+        await event.message.answer("Список устарел. Запустите /h или /w заново.")
         return
     await context.update_data(hodka_site=site)
     await context.set_state(HodkaDialog.waiting_count)
-    await event.message.answer("Введите количество ходок (целое число):")
+    data = await context.get_data()
+    await event.message.answer("Введите количество часов, например: 2,5" if data.get("hodka_hourly") else "Введите количество ходок (целое число):")
 
 
 @dp.message_created(HodkaDialog.selecting_site)
@@ -776,7 +777,8 @@ async def handle_hodka_manual_site(event, context):
         return
     await context.update_data(hodka_site=site)
     await context.set_state(HodkaDialog.waiting_count)
-    await event.message.answer("Введите количество ходок (целое число):")
+    data = await context.get_data()
+    await event.message.answer("Введите количество часов, например: 2,5" if data.get("hodka_hourly") else "Введите количество ходок (целое число):")
 
 
 @dp.message_created(HodkaDialog.waiting_photos)
@@ -836,7 +838,7 @@ async def handle_hodka_confirm(event, context):
         await asyncio.to_thread(send_submission, submission)
     except PickupReportRejected:
         logger.exception("API отклонило отчёт по ходкам")
-        await event.message.answer("Отчёт не принят. Проверьте данные у диспетчера и запустите /h заново.")
+        await event.message.answer("Отчёт не принят. Проверьте данные у диспетчера и запустите /h или /w заново.")
         return
     except ValueError as e:
         await event.message.answer(str(e))
@@ -886,22 +888,26 @@ async def handle_bunker_request(event: MessageCreated, context: MemoryContext) -
     await _start_bunker_dialog(event, context, mode="request")
 
 
+@dp.message_created(Command("w"))
 @dp.message_created(Command("h"))
 @_serialize_hodka
 async def handle_hodka_start(event: MessageCreated, context: MemoryContext) -> None:
     """Команда /h — ходка/рейс: выбор trip_removal-контрагента и ввод количества."""
+    text = str(getattr(getattr(event.message, "body", None), "text", "") or "")
+    hourly = text.split()[0].split("@")[0] == "/w"
     counterparties = [
-        c for c in get_trip_removal_counterparties() if _counterparty_title(c)
+        c for c in get_trip_removal_counterparties("hourly_work" if hourly else "trip_removal") if _counterparty_title(c)
     ]
     if not counterparties:
         await event.message.answer(
-            "Не найдено контрагентов с operation_type=trip_removal."
+            "Не найдено контрагентов для этого типа работ."
         )
         return
 
     await context.clear()
     await context.set_state(HodkaDialog.selecting)
     await context.update_data(
+        hodka_hourly=hourly,
         hodka_counterparties=counterparties,
         hodka_selected_contractor="",
         hodka_page=0,
@@ -912,7 +918,7 @@ async def handle_hodka_start(event: MessageCreated, context: MemoryContext) -> N
     )
 
     markup, _, _ = _build_hodka_keyboard_max(counterparties, 0)
-    prompt = "Команда /h (ходка/рейс).\nВыберите контрагента, для которого были сделаны ходки:"
+    prompt = "Выберите контрагента для почасовой работы:" if hourly else "Команда /h (ходка/рейс).\nВыберите контрагента, для которого были сделаны ходки:"
     await event.message.answer(text=prompt, attachments=[markup])
 
 
@@ -1636,7 +1642,7 @@ async def handle_hodka_callback(event: MessageCallback, context: MemoryContext) 
     if not isinstance(counterparties, list) or not counterparties:
         await context.clear()
         await event.message.delete()
-        await event.message.answer(text="Список контрагентов пуст. Запустите /h заново.")
+        await event.message.answer(text="Список контрагентов пуст. Запустите /h или /w заново.")
         return
 
     if payload.startswith("hpage:"):
@@ -1663,7 +1669,7 @@ async def handle_hodka_callback(event: MessageCallback, context: MemoryContext) 
     if idx < 0 or idx >= len(counterparties):
         await context.clear()
         await event.message.delete()
-        await event.message.answer("Список устарел. Запустите /h заново.")
+        await event.message.answer("Список устарел. Запустите /h или /w заново.")
         return
 
     contractor = _counterparty_title(counterparties[idx])
@@ -1696,6 +1702,16 @@ async def handle_hodka_count(event: MessageCreated, context: MemoryContext) -> N
         await event.message.answer("Введите число ходок, например: 2")
         return
 
+    data = await context.get_data()
+    if data.get('hodka_hourly'):
+        try:
+            hours = parse_work_hours(text)
+        except ValueError as exc:
+            await event.message.answer(str(exc))
+            return
+        await context.update_data(hodka_hours=str(hours), hodka_date_str=datetime.now().strftime('%d.%m.%Y'))
+        await _ask_waybill_max(event, context)
+        return
     trips_count = _parse_trips_count(text)
     if not trips_count:
         await event.message.answer("Введите положительное целое число, например: 2")
@@ -1705,7 +1721,7 @@ async def handle_hodka_count(event: MessageCreated, context: MemoryContext) -> N
     contractor = str(data.get("hodka_selected_contractor") or "").strip()
     if not contractor:
         await context.clear()
-        await event.message.answer("Контрагент не выбран. Запустите /h заново.")
+        await event.message.answer("Контрагент не выбран. Запустите /h или /w заново.")
         return
 
     date_str = datetime.now().strftime("%d.%m.%Y")
@@ -1763,7 +1779,7 @@ async def handle_hodka_volume_callback(event: MessageCallback, context: MemoryCo
     if not trips_count:
         await context.clear()
         await event.message.delete()
-        await event.message.answer("Данные отчёта устарели. Запустите /h заново.")
+        await event.message.answer("Данные отчёта устарели. Запустите /h или /w заново.")
         return
 
     body_volume = _parse_volume(payload.replace("hvol:", "", 1))
