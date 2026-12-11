@@ -67,8 +67,16 @@ class HourlyWorkTest(unittest.TestCase):
             append_pickup_row(row, 'hourly-id')
         self.assertEqual(sheet.appends, 1)
         self.assertEqual(sheet.rows[-1][3], 2.5)
-        self.assertEqual(sheet.rows[-1][4], '=ROUND(D3*H3;2)')
+        self.assertTrue(sheet.rows[-1][4].startswith('=IF(G3="ч";ROUND(D3*H3;2);IF(G3="м³";'))
+        self.assertIn("VLOOKUP(I3;'Бункеры'!$A:$F;", sheet.rows[-1][4])
         self.assertEqual(sheet.rows[-1][7], 1500)
+        with patch('pickup_delivery.get_sheets_client', return_value=sheet), patch('pickup_delivery._load_schema', return_value=schema):
+            append_pickup_row({'Дата': '11.12.2026', 'Контрагент': 'Бункеры', 'Объект': '1'}, 'legacy-after-hourly')
+        legacy_formula = sheet.rows[-1][4]
+        self.assertIn('IF(G3="ч";', legacy_formula)
+        self.assertIn('IF(G3="м³";', legacy_formula)
+        self.assertIn("VLOOKUP(I3;'Бункеры'!$A:$F;", legacy_formula)
+        self.assertEqual(sheet.rows[-1][7], '')
 
     def test_wrong_unit_and_missing_tariff_block_delivery(self):
         for unit, tariff in [('м³', '1500'), ('ч', ''), ('ч', 'NaN'), ('ч', '0')]:

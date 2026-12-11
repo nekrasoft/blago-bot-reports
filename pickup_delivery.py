@@ -96,7 +96,7 @@ def append_pickup_row(row: dict, submission_key: str, *, marker_kind: str = 'В�
             old_tariff = f'IF({lookup.format(column=6)}>0;{lookup.format(column=6)};{lookup.format(column=5)})'
             formula = f'=IF({unit_cell}="м³";ROUND({volume_cell}*{tariff_cell};2);{count_cell}*{old_tariff})'
             if row.get('Единица тарифа') == 'ч':
-                formula = f'=ROUND({count_cell}*{tariff_cell};2)'
+                formula = f'=IF({unit_cell}="ч";ROUND({count_cell}*{tariff_cell};2);{formula[1:]})'
             cells.append({'userEnteredValue': {'formulaValue': formula}})
             continue
         cells.append({'userEnteredValue': {'numberValue': value} if isinstance(value, (int, float)) else {'stringValue': str(value)}})
