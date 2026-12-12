@@ -51,6 +51,19 @@ def apply_volume_tariff(spreadsheet, row: dict) -> dict:
             '_skip_formula_columns': [*row.get('_skip_formula_columns', []), 'Выручка']}
 
 
+def _snapshot_revenue_formula(columns, number, unit):
+    def cell(name):
+        return _col_letter(columns.index(name) + 1) + str(number)
+    volume, tariff, count = cell('Объём, м³'), cell('Тариф на дату вывоза'), cell('Объект')
+    unit_cell, customer = cell('Единица тарифа'), cell('Контрагент')
+    lookup = f"VLOOKUP({customer};'Бункеры'!$A:$F;{{column}};FALSE)"
+    legacy = f'IF({lookup.format(column=6)}>0;{lookup.format(column=6)};{lookup.format(column=5)})'
+    formula = f'=IF({unit_cell}="м³";ROUND({volume}*{tariff};2);{count}*{legacy})'
+    if unit == 'ч':
+        formula = f'=IF({unit_cell}="ч";ROUND({count}*{tariff};2);{formula[1:]})'
+    return formula
+
+
 def append_pickup_row(row: dict, submission_key: str, *, marker_kind: str = 'ВЫВОЗ') -> None:
     """Write one atomic row; recover an ambiguous result by its marker."""
     client = get_sheets_client()
@@ -86,17 +99,7 @@ def append_pickup_row(row: dict, submission_key: str, *, marker_kind: str = 'В�
         elif name in ('Объект', 'Расход', 'Приход', 'Объём, м³', 'Тариф на дату вывоза', 'Выручка') and value != '':
             value = float(str(value).replace(',', '.'))
         if name == 'Выручка' and row.get('Единица тарифа') in ('м³', 'ч'):
-            volume_cell = _col_letter(columns.index('Объём, м³') + 1) + str(destination + 1)
-            tariff_cell = _col_letter(columns.index('Тариф на дату вывоза') + 1) + str(destination + 1)
-            row_number = destination + 1
-            unit_cell = _col_letter(columns.index('Единица тарифа') + 1) + str(row_number)
-            count_cell = _col_letter(columns.index('Объект') + 1) + str(row_number)
-            customer_cell = _col_letter(columns.index('Контрагент') + 1) + str(row_number)
-            lookup = f"VLOOKUP({customer_cell};'Бункеры'!$A:$F;{{column}};FALSE)"
-            old_tariff = f'IF({lookup.format(column=6)}>0;{lookup.format(column=6)};{lookup.format(column=5)})'
-            formula = f'=IF({unit_cell}="м³";ROUND({volume_cell}*{tariff_cell};2);{count_cell}*{old_tariff})'
-            if row.get('Единица тарифа') == 'ч':
-                formula = f'=IF({unit_cell}="ч";ROUND({count_cell}*{tariff_cell};2);{formula[1:]})'
+            formula = _snapshot_revenue_formula(columns, destination + 1, row.get('Единица тарифа'))
             cells.append({'userEnteredValue': {'formulaValue': formula}})
             continue
         cells.append({'userEnteredValue': {'numberValue': value} if isinstance(value, (int, float)) else {'stringValue': str(value)}})
@@ -131,6 +134,56 @@ def append_pickup_row(row: dict, submission_key: str, *, marker_kind: str = 'В�
     spreadsheet.batch_update({'requests': requests})
 
 
+def correct_pickup_volume(row: dict, submission_key: str, expected_volume) -> dict:
+    """Change only volume/revenue in the existing row; preserve its original tariff."""
+    schema = _load_schema()
+    sheet_id, gid = _parse_sheet_url(os.environ.get('GOOGLE_SHEET_URL') or schema['google_sheet_url'])
+    client = get_sheets_client()
+    client.set_timeout(60)
+    book = client.open_by_key(sheet_id)
+    sheet = book.get_worksheet_by_id(gid) if gid is not None else book.sheet1
+    columns = schema['google_sheet_columns']
+    if sheet.row_values(2)[:len(columns)] != columns:
+        raise ValueError('Заголовки кассы не соответствуют схеме.')
+    marker = f'[ВЫВОЗ:{submission_key}]'
+    notes = sheet.col_values(columns.index('Примечание') + 1)
+    matches = [i + 1 for i, note in enumerate(notes) if marker in str(note)]
+    if len(matches) != 1:
+        raise ValueError('Не найдена единственная строка отчёта. Нужна проверка таблицы.')
+    number = matches[0]
+    cells = sheet.row_values(number)
+    source = dict(zip(columns, cells))
+    if source.get('Контрагент') != row.get('Контрагент') or source.get('Единица тарифа') != 'м³':
+        raise ValueError('Контрагент или единица тарифа строки изменены. Нужна сверка.')
+    def positive(value):
+        try:
+            parsed = Decimal(str(value).replace(' ', '').replace('\u00a0', '').replace(',', '.'))
+        except InvalidOperation:
+            raise ValueError('Не заполнен объём или сохранённый тариф строки.')
+        if not parsed.is_finite() or parsed <= 0:
+            raise ValueError('Объём и сохранённый тариф должны быть больше нуля.')
+        parsed = parsed.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        if parsed <= 0:
+            raise ValueError('Количество или тариф после округления равны нулю.')
+        return parsed
+    volume = positive(row['Объём, м³'])
+    current = positive(source.get('Объём, м³', ''))
+    if current not in (positive(expected_volume), volume):
+        raise ValueError('Объём в таблице изменён после создания корректировки. Проверьте расхождение.')
+    tariff = positive(source.get('Тариф на дату вывоза', ''))
+    revenue = (volume * tariff).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+    if volume > 100000 or tariff > Decimal('9999999999.99') or revenue > Decimal('999999999999.99'):
+        raise ValueError('Объём, тариф или выручка превышают допустимый предел.')
+    volume_column = _col_letter(columns.index('Объём, м³') + 1)
+    revenue_column = _col_letter(columns.index('Выручка') + 1)
+    # Retrying after a lost response writes the same values into the same row.
+    sheet.batch_update([
+        {'range': f'{volume_column}{number}', 'values': [[float(volume)]]},
+        {'range': f'{revenue_column}{number}', 'values': [[_snapshot_revenue_formula(columns, number, 'м³')]]},
+    ], value_input_option='USER_ENTERED')
+    return {'volume': str(volume), 'tariff': str(tariff), 'revenue': str(revenue)}
+
+
 def deliver_one(client: httpx.Client) -> bool:
     base = _get_base_url()
     if not base:
@@ -142,15 +195,19 @@ def deliver_one(client: httpx.Client) -> bool:
         return False
     sent = False
     error = None
+    result = None
     try:
-        append_pickup_row(job['row'], job['submissionKey'])
+        if job.get('volumeRevision', 0) > 0:
+            result = correct_pickup_volume(job['row'], job['submissionKey'], job['expectedVolume'])
+        else:
+            append_pickup_row(job['row'], job['submissionKey'])
         sent = True
     except Exception as exc:
         if isinstance(exc, ValueError):
             error = str(exc)[:255]
         logger.exception('Google Sheets: доставка отчёта %s будет повторена', job['id'])
     response = client.post(f'{base}/api.php', params={'route': 'pickup-delivery/ack'}, headers=_get_write_api_headers(),
-        json={'id': job['id'], 'token': job['token'], 'sent': sent, 'error': error})
+        json={'id': job['id'], 'token': job['token'], 'sent': sent, 'error': error, 'volumeResult': result})
     response.raise_for_status()
     return True
 
