@@ -134,7 +134,7 @@ def append_pickup_row(row: dict, submission_key: str, *, marker_kind: str = 'В�
     spreadsheet.batch_update({'requests': requests})
 
 
-def correct_pickup_volume(row: dict, submission_key: str, expected_volume) -> dict:
+def correct_pickup_volume(row: dict, submission_key: str, expected_volume, *, accounting_only=False, allow_empty_volume=False) -> dict:
     """Change only volume/revenue in the existing row; preserve its original tariff."""
     schema = _load_schema()
     sheet_id, gid = _parse_sheet_url(os.environ.get('GOOGLE_SHEET_URL') or schema['google_sheet_url'])
@@ -153,7 +153,8 @@ def correct_pickup_volume(row: dict, submission_key: str, expected_volume) -> di
     number = matches[0]
     cells = sheet.row_values(number)
     source = dict(zip(columns, cells))
-    if source.get('Контрагент') != row.get('Контрагент') or source.get('Единица тарифа') != 'м³':
+    allowed_units = ('', 'бункер') if accounting_only else ('м³',)
+    if source.get('Контрагент') != row.get('Контрагент') or source.get('Единица тарифа', '') not in allowed_units:
         raise ValueError('Контрагент или единица тарифа строки изменены. Нужна сверка.')
     def positive(value):
         try:
@@ -167,9 +168,20 @@ def correct_pickup_volume(row: dict, submission_key: str, expected_volume) -> di
             raise ValueError('Количество или тариф после округления равны нулю.')
         return parsed
     volume = positive(row['Объём, м³'])
-    current = positive(source.get('Объём, м³', ''))
+    current_value = source.get('Объём, м³', '')
+    if accounting_only and not str(current_value).strip() and allow_empty_volume:
+        current_value = expected_volume
+    current = positive(current_value)
     if current not in (positive(expected_volume), volume):
         raise ValueError('Объём в таблице изменён после создания корректировки. Проверьте расхождение.')
+    if accounting_only:
+        if positive(source.get('Объект', '')) != positive(row.get('Объект', '')):
+            raise ValueError('Количество бункеров в таблице изменено. Нужна сверка.')
+        if volume > 100000:
+            raise ValueError('Объём превышает допустимый предел.')
+        column = _col_letter(columns.index('Объём, м³') + 1)
+        sheet.batch_update([{'range': f'{column}{number}', 'values': [[float(volume)]]}], value_input_option='RAW')
+        return {'volume': str(volume), 'volumeOnly': True}
     tariff = positive(source.get('Тариф на дату вывоза', ''))
     revenue = (volume * tariff).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
     if volume > 100000 or tariff > Decimal('9999999999.99') or revenue > Decimal('999999999999.99'):
@@ -198,7 +210,8 @@ def deliver_one(client: httpx.Client) -> bool:
     result = None
     try:
         if job.get('volumeRevision', 0) > 0:
-            result = correct_pickup_volume(job['row'], job['submissionKey'], job['expectedVolume'])
+            result = correct_pickup_volume(job['row'], job['submissionKey'], job['expectedVolume'],
+                accounting_only=job.get('volumeOnly', False), allow_empty_volume=job.get('volumeRevision') == 1)
         else:
             append_pickup_row(job['row'], job['submissionKey'])
         sent = True

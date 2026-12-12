@@ -24,6 +24,30 @@ class VolumeCorrectionDeliveryTest(unittest.TestCase):
         with patch('pickup_delivery.get_sheets_client', return_value=self.client), patch('pickup_delivery._load_schema', return_value=self.schema):
             return correct_pickup_volume(self.row, KEY, '30')
 
+    def test_bunker_correction_changes_only_volume_without_reading_or_writing_price(self):
+        self.cells[5] = ''
+        self.cells[6] = ''
+        self.cells[7] = ''
+        self.cells[4] = '2000'
+        self.row['Объект'] = '1'
+        with patch('pickup_delivery.get_sheets_client', return_value=self.client), patch('pickup_delivery._load_schema', return_value=self.schema):
+            result = correct_pickup_volume(self.row, KEY, '8', accounting_only=True, allow_empty_volume=True)
+        self.assertEqual(result, {'volume': '36.00', 'volumeOnly': True})
+        self.assertEqual(self.sheet.batch_update.call_args.args[0], [{'range':'F3','values':[[36.0]]}])
+        self.assertEqual(self.sheet.batch_update.call_args.kwargs['value_input_option'],'RAW')
+        self.assertEqual(self.cells[4], '2000')
+
+    def test_bunker_count_change_or_cleared_volume_after_first_revision_blocks_delivery(self):
+        self.cells[6] = ''
+        self.row['Объект'] = '2'
+        with patch('pickup_delivery.get_sheets_client', return_value=self.client), patch('pickup_delivery._load_schema', return_value=self.schema):
+            with self.assertRaisesRegex(ValueError,'Количество бункеров'):
+                correct_pickup_volume(self.row, KEY, '30', accounting_only=True)
+            self.cells[5] = ''
+            with self.assertRaises(ValueError):
+                correct_pickup_volume(self.row, KEY, '30', accounting_only=True)
+        self.sheet.batch_update.assert_not_called()
+
     def test_only_volume_and_revenue_change_using_snapshot_tariff(self):
         result = self.deliver()
         self.assertEqual(result, {'volume': '36.00', 'tariff': '1200.00', 'revenue': '43200.00'})
