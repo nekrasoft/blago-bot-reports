@@ -25,7 +25,7 @@ from telegram.ext import (
 from map_client import get_trip_removal_counterparties
 from pickup_submission import send_submission
 from map_client import PickupReportRejected
-from trip_pickup import confirmation_payload, trip_sites, manual_site, add_trip_photos, trip_summary, prepare_trip_submission, parse_work_hours, _build_trip_row, _parse_volume, _is_private_contractor
+from trip_pickup import MAX_WAYBILLS, trip_waybills, add_trip_waybills, confirmation_payload, trip_sites, manual_site, add_trip_photos, trip_summary, prepare_trip_submission, parse_work_hours, _build_trip_row, _parse_volume, _is_private_contractor
 
 STATE_HODKA_SELECT = 0
 STATE_HODKA_COUNT = 1
@@ -67,6 +67,7 @@ def _build_hodka_keyboard(counterparties: list[dict]) -> InlineKeyboardMarkup:
 def _build_waybill_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
+            [InlineKeyboardButton("Путевые листы загружены — дальше", callback_data="hfile_done")],
             [InlineKeyboardButton("Пропустить путевой лист", callback_data=HODKA_SKIP_FILE)],
             [InlineKeyboardButton("Отмена", callback_data=HODKA_CANCEL)],
         ]
@@ -416,7 +417,7 @@ async def hodka_save_count(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 async def _ask_waybill(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     text = (
-        "Загрузите путевой лист: фото или PDF подписанной мастером бумаги.\n"
+        f"Загрузите до {MAX_WAYBILLS} фото или PDF путевого листа одним или несколькими сообщениями. Затем нажмите «Путевые листы загружены — дальше».\n"
         "Если путевого листа нет, нажмите «Пропустить путевой лист»."
     )
     if update.callback_query and update.callback_query.message:
@@ -529,9 +530,15 @@ async def hodka_skip_file(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         _clear_hodka_data(context)
         await query.edit_message_text("Отменено.")
         return ConversationHandler.END
+    if data == "hfile_done":
+        if not trip_waybills(context.user_data):
+            await query.message.reply_text("Сначала прикрепите путевой лист или нажмите «Пропустить путевой лист».")
+            return STATE_HODKA_FILE
+        return await _ask_hodka_photos(update, context)
     if data != HODKA_SKIP_FILE:
         return STATE_HODKA_FILE
 
+    context.user_data["hodka_waybills"] = []
     await query.edit_message_text("Путевой лист пропущен.")
     return await _ask_hodka_photos(update, context, waybill_token=None)
 
@@ -541,7 +548,9 @@ async def hodka_save_file(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return STATE_HODKA_FILE
 
     try:
-        context.user_data['hodka_waybill'] = await _download_telegram_waybill(update.message)
+        if len(trip_waybills(context.user_data)) >= MAX_WAYBILLS:
+            raise ValueError(f'Уже загружено {MAX_WAYBILLS} файлов. Нажмите «Путевые листы загружены — дальше».')
+        count = add_trip_waybills(context.user_data, [await _download_telegram_waybill(update.message)])
     except ValueError as e:
         await update.message.reply_text(str(e))
         return STATE_HODKA_FILE
@@ -549,7 +558,8 @@ async def hodka_save_file(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         logger.exception("Не удалось загрузить путевой лист ходки")
         await update.message.reply_text("Не удалось загрузить путевой лист. Попробуйте ещё раз.")
         return STATE_HODKA_FILE
-    return await _ask_hodka_photos(update, context)
+    await update.message.reply_text(f"Принято файлов путевого листа: {count}/{MAX_WAYBILLS}. Можно добавить ещё или продолжить.", reply_markup=_build_waybill_keyboard())
+    return STATE_HODKA_FILE
 
 
 async def hodka_file_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -561,6 +571,7 @@ async def hodka_file_text(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await update.message.reply_text("Отменено.")
         return ConversationHandler.END
     if text in {"нет", "не", "no", "skip", "пропустить", "без файла"}:
+        context.user_data["hodka_waybills"] = []
         return await _ask_hodka_photos(update, context, waybill_token=None)
     await update.message.reply_text(
         "Отправьте фото или PDF путевого листа либо нажмите «Пропустить путевой лист».",
@@ -618,7 +629,7 @@ def get_hodka_conversation_handler() -> ConversationHandler:
             STATE_HODKA_FILE: [
                 CallbackQueryHandler(
                     hodka_skip_file,
-                    pattern=r"^(hfile_skip|hcancel)$",
+                    pattern=r"^(hfile_done|hfile_skip|hcancel)$",
                 ),
                 MessageHandler(
                     (filters.PHOTO | filters.Document.ALL) & ~filters.COMMAND,

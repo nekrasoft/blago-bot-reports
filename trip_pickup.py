@@ -7,7 +7,7 @@ from pathlib import Path
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from hashlib import sha256
 
-from bunker_pickup import MAX_SITE_PHOTOS
+from bunker_pickup import MAX_SITE_PHOTOS, MAX_WAYBILLS
 from map_client import get_all_bunkers
 from pickup_submission import prepare_submission
 from waybill_notes import format_note_with_waybill_token
@@ -122,6 +122,30 @@ def add_trip_photos(data: dict, files: list[dict]) -> int:
     return len(photos)
 
 
+def trip_waybills(data: dict) -> list[dict]:
+    # Keep reports started before this update compatible with the new file list.
+    if 'hodka_waybills' in data:
+        return data['hodka_waybills']
+    return [data['hodka_waybill']] if data.get('hodka_waybill') else []
+
+
+def add_trip_waybills(data: dict, files: list[dict]) -> int:
+    waybills = list(trip_waybills(data))
+    def identity(file):
+        return file.get('source_file_id') or sha256(file['file_bytes']).hexdigest()
+    seen = {identity(file) for file in waybills}
+    incoming = []
+    for file in files:
+        key = identity(file)
+        if key not in seen:
+            incoming.append(file)
+            seen.add(key)
+    if len(waybills) + len(incoming) > MAX_WAYBILLS:
+        raise ValueError(f'Можно прикрепить не более {MAX_WAYBILLS} файлов путевого листа. Уже загружено: {len(waybills)}.')
+    data['hodka_waybills'] = waybills + incoming
+    return len(data['hodka_waybills'])
+
+
 def confirmation_payload(data: dict) -> str:
     key = data.setdefault('hodka_confirmation_key', uuid4().hex)
     return f'hconfirm:{key}'
@@ -142,12 +166,12 @@ def trip_summary(data: dict) -> str:
         return (f"Почасовая работа: {data['hodka_selected_contractor']}\n"
                 f"Площадка: {', '.join(filter(None, (site['district'], site['address'])))}\n"
                 f"Часы: {data['hodka_hours']}\nФото: {len(data.get('hodka_photos') or [])}\n"
-                f"Путевой лист: {'приложен' if data.get('hodka_waybill') else 'не приложен'}")
+                f"Файлов путевого листа: {len(trip_waybills(data))}")
     text = (f"Ходки: {data['hodka_selected_contractor']}\n"
             f"Площадка: {', '.join(filter(None, (site['district'], site['address'])))}\n"
             f"Количество ходок: {data['hodka_trips_count']}\n{data['hodka_volume_note']}\n"
             f"Фото: {len(data.get('hodka_photos') or [])}\n"
-            f"Путевой лист: {'приложен' if data.get('hodka_waybill') else 'не приложен'}")
+            f"Файлов путевого листа: {len(trip_waybills(data))}")
     if data.get('hodka_cash_income'):
         text += f"\nНаличные: {data['hodka_cash_income']} ₽"
     return text
@@ -172,7 +196,7 @@ def prepare_trip_submission(data: dict, *, source, user_id, name, chat_id, messa
     if not data.get('hodka_cash_income'):
         row.update({'Объём, м³': str(volume), 'Единица тарифа': 'м³'})
     draft = {'site_photos': data.get('hodka_photos') or [],
-             'waybills': [data['hodka_waybill']] if data.get('hodka_waybill') else []}
+             'waybills': trip_waybills(data)}
     submission = prepare_submission(draft, source=source, user_id=user_id, name=name, chat_id=chat_id, message_id=message_id,
         trip_details={'counterpartyId': data['hodka_counterparty_id'], 'tripsCount': data['hodka_trips_count'],
                       'tripVolumeM3': str(volume), 'district': site['district'], 'address': site['address'],
@@ -195,7 +219,7 @@ def prepare_hourly_submission(data: dict, *, source, user_id, name, chat_id, mes
     row = _build_trip_row(data['hodka_selected_contractor'], str(hours), data['hodka_date_str'], note)
     row.update({'Структура': 'ЮЛ - Почасовая работа', 'Единица тарифа': 'ч'})
     draft = {'site_photos': data.get('hodka_photos') or [],
-             'waybills': [data['hodka_waybill']] if data.get('hodka_waybill') else []}
+             'waybills': trip_waybills(data)}
     submission = prepare_submission(draft, source=source, user_id=user_id, name=name, chat_id=chat_id,
         message_id=message_id, trip_details={'counterpartyId': data['hodka_counterparty_id'],
         'workHours': str(hours), 'district': site['district'], 'address': site['address']}, sheet_row=row)

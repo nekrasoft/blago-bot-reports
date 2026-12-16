@@ -66,7 +66,7 @@ from map_client import (
 )
 from persistent_context import PersistentMaxContext
 from pickup_submission import prepare_submission, send_submission, submission_identity
-from trip_pickup import confirmation_payload, trip_sites, manual_site, add_trip_photos, trip_summary, prepare_trip_submission, parse_work_hours
+from trip_pickup import trip_waybills, add_trip_waybills, confirmation_payload, trip_sites, manual_site, add_trip_photos, trip_summary, prepare_trip_submission, parse_work_hours
 
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
@@ -294,6 +294,7 @@ WAYBILL_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".
 
 def _build_pickup_waybill_keyboard_max() -> object:
     builder = InlineKeyboardBuilder()
+    builder.row(CallbackButton(text="Путевые листы загружены — дальше", payload="hfile_done"))
     builder.row(CallbackButton(text="Пропустить путевой лист", payload="hfile_skip"))
     builder.row(CallbackButton(text="Отмена", payload="hcancel"))
     return builder.as_markup()
@@ -439,13 +440,6 @@ def _normalize_waybill_file_name(
     return f"waybill_{token}{extension}"
 
 
-def _select_max_waybill_attachment(attachments: list[object]) -> object | None:
-    for attachment in attachments:
-        if _is_max_waybill_attachment(attachment):
-            return attachment
-    return None
-
-
 def _is_max_waybill_attachment(attachment: object) -> bool:
     type_text = _attachment_type_text(attachment)
     url = _attachment_payload_url(attachment)
@@ -520,15 +514,6 @@ async def _download_max_waybill_attachment(attachment: object) -> dict:
         "content_type": detected_content_type,
         "source_file_id": source_file_id,
     }
-
-
-async def _download_max_waybill(message) -> dict:
-    body = getattr(message, "body", None)
-    attachments = list(getattr(body, "attachments", None) or [])
-    attachment = _select_max_waybill_attachment(attachments)
-    if attachment is None:
-        raise ValueError("Загрузите картинку или PDF с путевым листом.")
-    return await _download_max_waybill_attachment(attachment)
 
 
 async def _download_max_waybills(message, limit: int) -> list[dict]:
@@ -1740,7 +1725,7 @@ async def _ask_waybill_max(event: MessageCreated | MessageCallback, context: Mem
     await context.set_state(HodkaDialog.waiting_file)
     await event.message.answer(
         text=(
-            "Загрузите путевой лист: фото или PDF подписанной мастером бумаги.\n"
+            f"Загрузите до {MAX_WAYBILLS} фото или PDF путевого листа одним или несколькими сообщениями. Затем нажмите «Путевые листы загружены — дальше».\n"
             "Если путевого листа нет, нажмите «Пропустить путевой лист»."
         ),
         attachments=[_build_pickup_waybill_keyboard_max()],
@@ -1851,10 +1836,18 @@ async def handle_hodka_file_callback(event: MessageCallback, context: MemoryCont
         await event.message.delete()
         await event.message.answer(text="Отменено.")
         return
+    if payload == "hfile_done":
+        data = await context.get_data()
+        if not trip_waybills(data):
+            await event.message.answer("Сначала прикрепите путевой лист или нажмите «Пропустить путевой лист».")
+            return
+        await _ask_hodka_photos_max(event, context)
+        return
     if payload != "hfile_skip":
         return
 
     await event.message.delete()
+    await context.update_data(hodka_waybills=[])
     await event.message.answer(text="Путевой лист пропущен.")
     await _ask_hodka_photos_max(event, context, waybill_token=None)
 
@@ -1870,6 +1863,7 @@ async def handle_hodka_file(event: MessageCreated, context: MemoryContext) -> No
         await event.message.answer("Отменено.")
         return
     if text in {"нет", "не", "no", "skip", "пропустить", "без файла"}:
+        await context.update_data(hodka_waybills=[])
         await _ask_hodka_photos_max(event, context, waybill_token=None)
         return
 
@@ -1882,8 +1876,16 @@ async def handle_hodka_file(event: MessageCreated, context: MemoryContext) -> No
         return
 
     try:
-        file_info = await _download_max_waybill(event.message)
-        await context.update_data(hodka_waybill=file_info)
+        data = await context.get_data()
+        remaining = MAX_WAYBILLS - len(trip_waybills(data))
+        if remaining <= 0:
+            raise ValueError(f'Уже загружено {MAX_WAYBILLS} файлов. Нажмите «Путевые листы загружены — дальше».')
+        selected = [attachment for attachment in attachments if _is_max_waybill_attachment(attachment)]
+        if len(selected) > remaining:
+            raise ValueError(f'Можно добавить ещё {remaining} файлов. Отправьте их отдельным сообщением.')
+        files = await _download_max_waybills(event.message, remaining)
+        count = add_trip_waybills(data, files)
+        await context.update_data(hodka_waybills=data['hodka_waybills'])
     except ValueError as e:
         await event.message.answer(str(e))
         return
@@ -1891,7 +1893,7 @@ async def handle_hodka_file(event: MessageCreated, context: MemoryContext) -> No
         logger.exception("Не удалось загрузить путевой лист ходки")
         await event.message.answer("Не удалось загрузить путевой лист. Попробуйте ещё раз.")
         return
-    await _ask_hodka_photos_max(event, context)
+    await event.message.answer(f"Принято файлов путевого листа: {count}/{MAX_WAYBILLS}. Можно добавить ещё или продолжить.", attachments=[_build_pickup_waybill_keyboard_max()])
 
 
 
