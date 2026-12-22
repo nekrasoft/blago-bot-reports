@@ -228,12 +228,13 @@ def deliver_one(client: httpx.Client) -> bool:
 def start_delivery_worker() -> None:
     def run():
         from expense_outbox import deliver_expense_one
+        from work_counterparty_delivery import deliver_counterparty_change
         with (state_directory() / 'pickup-delivery.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             with httpx.Client(timeout=60) as client:
                 while True:
                     try:
-                        worked = deliver_one(client)
+                        worked = deliver_counterparty_change(client) or deliver_one(client)
                         delay = 2 if worked else 15
                     except Exception:
                         logger.exception('Не удалось обработать очередь расчётной таблицы')
