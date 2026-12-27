@@ -46,7 +46,7 @@ def apply_volume_tariff(spreadsheet, row: dict) -> dict:
     tariff = positive(matches[0].get(tariff_header, '')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
     if tariff <= 0:
         raise ValueError('Тариф после округления должен быть больше нуля.')
-    return {**row, 'Тариф на дату вывоза': str(tariff),
+    return {**row, **({'Структура': 'ЮЛ - Аренда техники'} if unit == 'ч' else {}), 'Тариф на дату вывоза': str(tariff),
             'Выручка': str((volume * tariff).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)),
             '_skip_formula_columns': [*row.get('_skip_formula_columns', []), 'Выручка']}
 

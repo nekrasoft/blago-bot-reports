@@ -903,7 +903,7 @@ async def handle_hodka_start(event: MessageCreated, context: MemoryContext) -> N
     )
 
     markup, _, _ = _build_hodka_keyboard_max(counterparties, 0)
-    prompt = "Выберите контрагента для почасовой работы:" if hourly else "Команда /h (ходка/рейс).\nВыберите контрагента, для которого были сделаны ходки:"
+    prompt = "Выберите контрагента для аренды техники:" if hourly else "Команда /h (ходка/рейс).\nВыберите контрагента, для которого были сделаны ходки:"
     await event.message.answer(text=prompt, attachments=[markup])
 
 

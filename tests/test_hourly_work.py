@@ -33,7 +33,7 @@ class HourlyWorkTest(unittest.TestCase):
         self.assertEqual(submission['request']['report_type'], 'hourly')
         self.assertEqual(submission['request']['trip_details']['workHours'], '2.50')
         self.assertEqual(submission['row']['Объект'], '2.50')
-        self.assertEqual(submission['row']['Структура'], 'ЮЛ - Почасовая работа')
+        self.assertEqual(submission['row']['Структура'], 'ЮЛ - Аренда техники')
         self.assertEqual(submission['row']['Единица тарифа'], 'ч')
         self.assertNotIn('Объём, м³', submission['row'])
         self.assertNotIn('Приход', submission['row'])
@@ -42,6 +42,7 @@ class HourlyWorkTest(unittest.TestCase):
         for token in submission['request']['waybill_tokens'] + submission['photo_tokens']:
             self.assertIn(token, submission['row']['Примечание'])
         self.assertIn('Часы: 2.5', trip_summary(data))
+        self.assertIn('Аренда техники:', trip_summary(data))
         data['hodka_hours'] = '8'
         self.assertIs(prepare_trip_submission(data, source='telegram', user_id=42, name='Водитель', chat_id=1), submission)
 

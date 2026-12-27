@@ -163,7 +163,7 @@ def parse_work_hours(text: str) -> Decimal:
 def trip_summary(data: dict) -> str:
     site = data['hodka_site']
     if data.get('hodka_hourly'):
-        return (f"Почасовая работа: {data['hodka_selected_contractor']}\n"
+        return (f"Аренда техники: {data['hodka_selected_contractor']}\n"
                 f"Площадка: {', '.join(filter(None, (site['district'], site['address'])))}\n"
                 f"Часы: {data['hodka_hours']}\nФото: {len(data.get('hodka_photos') or [])}\n"
                 f"Файлов путевого листа: {len(trip_waybills(data))}")
@@ -217,7 +217,7 @@ def prepare_hourly_submission(data: dict, *, source, user_id, name, chat_id, mes
     site = data['hodka_site']
     note = ', '.join(filter(None, (site['district'], site['address'])))
     row = _build_trip_row(data['hodka_selected_contractor'], str(hours), data['hodka_date_str'], note)
-    row.update({'Структура': 'ЮЛ - Почасовая работа', 'Единица тарифа': 'ч'})
+    row.update({'Структура': 'ЮЛ - Аренда техники', 'Единица тарифа': 'ч'})
     draft = {'site_photos': data.get('hodka_photos') or [],
              'waybills': trip_waybills(data)}
     submission = prepare_submission(draft, source=source, user_id=user_id, name=name, chat_id=chat_id,
