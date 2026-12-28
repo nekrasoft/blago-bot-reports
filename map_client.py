@@ -53,10 +53,17 @@ def _get_write_api_headers() -> dict:
     return _build_api_key_headers(write_key)
 
 
-def get_all_bunkers(*, counterparty_id=None) -> list[dict]:
+class MapServiceUnavailable(RuntimeError):
+    def __init__(self):
+        super().__init__('Карта временно недоступна. Не удалось загрузить заявки. Повторите команду позже или сообщите диспетчеру.')
+
+
+def get_all_bunkers(*, counterparty_id=None, strict: bool = False) -> list[dict]:
     """Получение всех бункеров с карты."""
     base = _get_base_url()
     if not base or not httpx:
+        if strict:
+            raise MapServiceUnavailable()
         return []
     headers = _get_read_api_headers()
     try:
@@ -64,13 +71,19 @@ def get_all_bunkers(*, counterparty_id=None) -> list[dict]:
         resp = httpx.get(f"{base}/api/bunkers", headers=headers, timeout=10.0, **options)
         resp.raise_for_status()
         data = resp.json()
+        if not isinstance(data, list) or any(not isinstance(item, dict) for item in data):
+            raise ValueError('Неожиданный формат списка бункеров')
         logger.info("Карта: GET /api/bunkers — загружено %s бункеров", len(data))
         return data
     except httpx.HTTPStatusError as e:
         logger.warning("Карта: GET /api/bunkers — HTTP %s, %s", e.response.status_code, (e.response.text or "")[:150])
+        if strict:
+            raise MapServiceUnavailable() from e
         return []
     except Exception as e:
         logger.warning("Карта: GET /api/bunkers — ошибка: %s", e)
+        if strict:
+            raise MapServiceUnavailable() from e
         return []
 
 

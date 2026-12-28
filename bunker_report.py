@@ -29,6 +29,7 @@ from bunker_pickup import (
 )
 
 from map_client import (
+    MapServiceUnavailable,
     PickupReportRejected,
     dedupe_bunker_items,
     get_all_bunkers,
@@ -51,9 +52,9 @@ PAGE_SIZE = 8
 CANCEL = "cancel"
 
 
-def _get_sorted_bunkers() -> list[dict]:
+def _get_sorted_bunkers(*, strict: bool = False) -> list[dict]:
     """Все бункеры, отсортированные по short-name, district и number."""
-    bunkers = get_all_bunkers()
+    bunkers = get_all_bunkers(strict=True) if strict else get_all_bunkers()
 
     def _norm(value: object) -> str:
         return str(value or "").strip().lower()
@@ -361,7 +362,11 @@ async def _bunker_start_impl(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return STATE_CONFIRM
     _clear_report(context)
     mode = context.user_data.get("bunker_mode", "report")
-    available = [b for b in _filter_bunkers_by_mode(_get_sorted_bunkers(), mode) if b.get("id")]
+    try:
+        available = [b for b in _filter_bunkers_by_mode(_get_sorted_bunkers(strict=True), mode) if b.get("id")]
+    except MapServiceUnavailable as error:
+        await update.message.reply_text(str(error))
+        return ConversationHandler.END
     if not available:
         text = "Нет бункеров без активной заявки." if mode == "request" else "Нет активных заявок на вывоз."
         await update.message.reply_text(text)

@@ -58,6 +58,7 @@ from driver_work_time_db import (
 )
 from driver_work_time_periods import format_month, get_month_range
 from map_client import (
+    MapServiceUnavailable,
     PickupReportRejected,
     get_bunker_log_entry,
     get_bunker_identity_key,
@@ -1186,7 +1187,11 @@ async def _start_bunker_dialog(
     if data.get("submission"):
         await event.message.answer("Сначала подтвердите предыдущий отчёт.", attachments=[_pickup_confirm_keyboard_max()])
         return
-    available = [b for b in _filter_bunkers_by_mode(_get_sorted_bunkers(), mode) if b.get("id")]
+    try:
+        available = [b for b in _filter_bunkers_by_mode(_get_sorted_bunkers(strict=True), mode) if b.get("id")]
+    except MapServiceUnavailable as error:
+        await event.message.answer(str(error))
+        return
     if not available:
         text = "Нет бункеров без активной заявки." if mode == "request" else "Нет активных заявок на вывоз."
         await event.message.answer(text)
